@@ -2,6 +2,35 @@
 
 <!-- shipit.sh inserts new entries directly below this line. Do not remove it. -->
 
+## 1.3.20 — 2026-12-15
+
+**KVM: reach rigel/bellatrix when mDNS is down, and no phantom tile without a secondary**
+
+Three fixes to the KVM path, all surfacing now that the Windows boxes stopped
+advertising Bonjour so their `.local` names no longer resolve (the bare
+Tailscale names still do).
+
+- Reconnect watchdog (KVM.swift): the 2s fallback no longer abandons a primary
+  whose ssh is still alive and connecting — a Tailscale name whose box answers
+  in 2-4s through a PowerShell login shell is slow, not dead. It only falls back
+  when the primary has actually errored or exited. This was stranding a
+  reachable box on its dead `.local` fallback in a 1000+-attempt loop.
+
+- Fallback return path (KVM.swift): the fallback connect now carries the
+  original name as its own fallback, so a dead `.local`/IP can never strand the
+  channel permanently — it returns to the primary, which recovers the moment the
+  box is back on the tailnet.
+
+- Resolution fallback (MonitorController.swift addressForHost): a `.local` host
+  now falls back to its bare Tailscale/ssh_config form (the inverse of the
+  existing bare -> `.local` rule), so a stray `.local` recovers on its own.
+
+- Crossing portal gate (KVM.swift): the crossing doorway arms only when a real
+  SECONDARY display is present (the portal, distinct from and not the main
+  display). With no secondary it used to fall back to the main display's right
+  edge, sprouting a phantom chooser at the edge of the Mac's only screen. That
+  edge now stays inert until a secondary is actually attached.
+
 ## 1.3.19 — 2026-11-25
 
 **KVM transport: back off a failing reconnect and log why it failed**

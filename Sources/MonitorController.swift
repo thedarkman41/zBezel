@@ -1103,7 +1103,17 @@ final class MonitorController: ObservableObject {
         kvm.addressForHost = { [weak self] host in
             let target = self?.discovery.agents[host.lowercased()]?.fallbackTarget ?? ""
             if !target.isEmpty { return target }
-            return (host.contains(".") || host.isEmpty) ? nil : "\(host).local"
+            if host.isEmpty { return nil }
+            // A `.local` mDNS name falls back to its BARE form — the Tailscale /
+            // ssh_config name, which still resolves when the box has stopped
+            // advertising Bonjour (the Windows boxes do that) or mDNS is otherwise
+            // down. Without this a host dialed as "<box>.local" (e.g. a proxyHost
+            // saved with the suffix) is stranded the moment mDNS fails, because a
+            // dotted name used to get no fallback at all. A bare short name still
+            // falls the other way, to its `.local` LAN name; any other dotted host
+            // (an IP, a real FQDN) is already final.
+            if host.lowercased().hasSuffix(".local") { return String(host.dropLast(6)) }
+            return host.contains(".") ? nil : "\(host).local"
         }
         // Coming home gets the mirror of a pick's dissolve: fade the machine out
         // on its own side, switch, then reveal the Mac with its curtain.

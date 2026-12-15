@@ -414,10 +414,23 @@ final class KVMTransport {
                   !self.closed,                     // not deliberately shut since
                   self.lastHost == attemptHost,   // not already reconnected elsewhere
                   self.lastFallback == ip,          // fallback still pending
-                  !self.isReady                     // and it never came up
+                  !self.isReady,                    // and it never came up
+                  // AND the primary actually FAILED — its ssh errored or exited.
+                  // A primary that is still connecting (the common case: a
+                  // Tailscale name whose box answers in 2–4s through a PowerShell
+                  // login shell) is slow, not dead. Abandoning it here for the
+                  // `.local`/IP fallback is exactly how a reachable box gets
+                  // stranded on a name that no longer resolves once the box stops
+                  // advertising mDNS. A live primary is left to reach "ready";
+                  // reconnect/backoff handles one that is genuinely hung.
+                  (self.lastError != nil || !self.isConnected)
             else { return }
-            KVMLog.write("channel to \(attemptHost) never became ready; falling back to \(ip)")
-            self.connect(host: ip, exePath: self.lastExePath)   // no fallback beyond the IP
+            KVMLog.write("channel to \(attemptHost) failed; falling back to \(ip)")
+            // Keep the original name as the fallback-of-the-fallback so a dead
+            // `.local`/IP can never strand us permanently: once the fallback also
+            // fails we return to the primary, which recovers the moment its box
+            // is back on the tailnet.
+            self.connect(host: ip, exePath: self.lastExePath, fallback: attemptHost)
         }
     }
 
@@ -1043,9 +1056,21 @@ final class KVMController {
                 // effectively ends at the built-in screen even though the panel
                 // is still in its display list.
                 let panelIsMine = panelShowsMac && lockedIndex == nil
-                let doorway = panelIsMine ? (portalBounds ?? macBounds) : mainBounds
+                // The crossing doorway lives at the far edge of the SECONDARY
+                // display the panel is (the portal). With no secondary present —
+                // the panel off, switched to a machine so the Mac no longer
+                // enumerates it, or simply absent — there is nothing to cross to,
+                // so the Mac's own single-screen right edge must stay inert instead
+                // of sprouting a phantom chooser. A portal that is absent, gone, or
+                // is itself the main display is not a secondary desktop.
+                let hasSecondaryPortal = portalDisplay.map {
+                    $0 != CGMainDisplayID() && !CGDisplayBounds($0).isEmpty
+                } ?? false
+                let doorway: CGRect? = panelIsMine
+                    ? (hasSecondaryPortal ? portalBounds : nil)
+                    : mainBounds
                 let where_ = event.location
-                if where_.x >= doorway.maxX - 1, !choosing {
+                if let doorway, where_.x >= doorway.maxX - 1, !choosing {
                     // Whether a button is DOWN is the only trustworthy sign that
                     // this crossing is a drag. The drag pasteboard cannot answer
                     // it: macOS never empties it, so it still holds the last
