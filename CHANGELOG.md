@@ -2,6 +2,27 @@
 
 <!-- shipit.sh inserts new entries directly below this line. Do not remove it. -->
 
+## 1.3.21 — 2026-12-15
+
+**KVM: revert the secondary-portal doorway gate**
+
+The gate added in the previous commit was a misread of "the tile should only
+appear if there is a secondary desktop." The real reason the pointer would not
+cross to bellatrix was not the doorway geometry: this Mac moved to a different
+subnet (192.168.3.x) from the Windows boxes (192.168.12.x), reachable only over
+Tailscale, so zBezel's LAN-broadcast machine discovery can no longer see them.
+bellatrix was therefore never discovered and had no machine for its HDMI input,
+so a crossing fell back to the only configured machine (rigel) and hit the
+machine-to-machine refusal. The fix is to PIN bellatrix as a static machine —
+exactly the mechanism manualPins documents for a machine discovery cannot see —
+which is configuration, not code.
+
+The doorway gate, besides not addressing that, would make the Mac's own screen
+edge inert whenever there is no secondary Mac display, which breaks the normal
+Mac->PC crossing on a single-display setup. Reverted. The transport fixes from
+this branch (reconnect watchdog, and the .local->bare addressForHost fallback)
+are correct and stay.
+
 ## 1.3.20 — 2026-12-15
 
 **KVM: reach rigel/bellatrix when mDNS is down, and no phantom tile without a secondary**

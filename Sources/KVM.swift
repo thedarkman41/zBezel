@@ -1056,21 +1056,9 @@ final class KVMController {
                 // effectively ends at the built-in screen even though the panel
                 // is still in its display list.
                 let panelIsMine = panelShowsMac && lockedIndex == nil
-                // The crossing doorway lives at the far edge of the SECONDARY
-                // display the panel is (the portal). With no secondary present —
-                // the panel off, switched to a machine so the Mac no longer
-                // enumerates it, or simply absent — there is nothing to cross to,
-                // so the Mac's own single-screen right edge must stay inert instead
-                // of sprouting a phantom chooser. A portal that is absent, gone, or
-                // is itself the main display is not a secondary desktop.
-                let hasSecondaryPortal = portalDisplay.map {
-                    $0 != CGMainDisplayID() && !CGDisplayBounds($0).isEmpty
-                } ?? false
-                let doorway: CGRect? = panelIsMine
-                    ? (hasSecondaryPortal ? portalBounds : nil)
-                    : mainBounds
+                let doorway = panelIsMine ? (portalBounds ?? macBounds) : mainBounds
                 let where_ = event.location
-                if let doorway, where_.x >= doorway.maxX - 1, !choosing {
+                if where_.x >= doorway.maxX - 1, !choosing {
                     // Whether a button is DOWN is the only trustworthy sign that
                     // this crossing is a drag. The drag pasteboard cannot answer
                     // it: macOS never empties it, so it still holds the last
