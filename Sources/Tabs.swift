@@ -1274,6 +1274,26 @@ private struct KVMMachinesCard: View {
                                   ? "Push this app's agent and restart it so the source matches."
                                   : "Push the agent over SSH and start it."))
                     }
+                    if controller.restartingServiceHosts.contains(machine.host.lowercased()) {
+                        HStack(spacing: 4) {
+                            ProgressView().controlSize(.small).scaleEffect(0.7)
+                            Text("restarting agent…")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(Theme.textDim)
+                        }
+                    } else if health == .serveDown {
+                        Button {
+                            controller.restartService(host: machine.host, force: true)
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "arrow.clockwise.circle").font(.system(size: 9.5))
+                                Text("Restart BezelAgent").font(.system(size: 10.5, weight: .medium))
+                            }
+                            .foregroundStyle(Theme.accent)
+                        }
+                        .buttonStyle(.plain)
+                        .help("The agent's service on 127.0.0.1:9110 is down. Restart it (ends and re-runs BezelAgentService) so the stream and console input work.")
+                    }
                     // Discovery is unauthenticated, so a machine receives keyboard
                     // and mouse only once approved. Until then it shows here but
                     // stays out of the input chain.
@@ -1390,6 +1410,7 @@ private struct KVMMachinesCard: View {
         switch health {
         case .ok:          return Theme.ok
         case .mismatch:    return Theme.warning
+        case .serveDown:   return Theme.warning
         case .notRunning, .unreachable, .unknown: return Theme.textDim
         }
     }
@@ -1398,6 +1419,7 @@ private struct KVMMachinesCard: View {
         switch health {
         case .ok:          return "Agent source matches this app — a redeploy would change nothing."
         case .mismatch:    return "Agent is running but its source differs from this app. Redeploy to match."
+        case .serveDown:   return "Reachable, but its agent service (127.0.0.1:9110) is down — restart it to stream or control the console."
         case .notRunning:  return "Reachable, but no agent is running there."
         case .unreachable: return "Not reachable over SSH — the machine may be off or asleep."
         case .unknown:     return "Checking…"

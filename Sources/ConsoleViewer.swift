@@ -171,11 +171,27 @@ private final class ViewerWindow: NSWindow, NSWindowDelegate, WKNavigationDelega
         let remote = ConsoleViewer.remotePort
         Task.detached { [weak self] in
             // 1 — tell the agent to serve. Idempotent: an answer of "already"
-            // means someone else is watching too, which is fine.
-            let started = await ConsoleViewer.run(
-                "/usr/bin/ssh",
-                ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host,
-                 "& \"$HOME\\bezel\\BezelAgent.exe\" client stream start \(remote) 5 1600 65"])
+            // means someone else is watching too, which is fine. If the serve
+            // service (127.0.0.1:9110) is down — SSH up but nothing listening —
+            // restart BezelAgentService once and retry, so a dead session-1
+            // serve agent self-heals instead of surfacing the "cannot reach" error.
+            func startStream() async -> (status: Int32, output: String) {
+                await ConsoleViewer.run(
+                    "/usr/bin/ssh",
+                    ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host,
+                     "& \"$HOME\\bezel\\BezelAgent.exe\" client stream start \(remote) 5 1600 65"])
+            }
+
+            var started = await startStream()
+            if !started.output.contains("\"ok\":true")
+                && AgentHealth.shouldSelfHeal(streamStatus: started.status, streamOutput: started.output) {
+                await self?.show("The Bezel service on \(host) is down — restarting it…")
+                let recovered = BezelAgentService.restartAndWait(host: host, timeout: 5)
+                if recovered {
+                    started = await startStream()
+                }
+            }
+
             guard started.output.contains("\"ok\":true") else {
                 await self?.fail("Could not start the stream on \(host): "
                                  + (started.output.isEmpty ? "no answer" : started.output))

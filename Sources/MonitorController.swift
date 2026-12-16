@@ -1567,6 +1567,12 @@ final class MonitorController: ObservableObject {
                     if health == .notRunning {
                         self.healAgent(host: host)
                     }
+                    // Reachable and deployed, but the session-1 serve on :9110 is
+                    // down — restart the service (not a reinstall) so the stream
+                    // and console input work again, throttled like the heal above.
+                    if health == .serveDown {
+                        self.restartService(host: host)
+                    }
                 }
             }
         }
@@ -1622,6 +1628,33 @@ final class MonitorController: ObservableObject {
             }
             // Re-probe regardless: a successful heal lets the dot go green and the
             // link come straight back up rather than waiting for the next sweep.
+            checkParity()
+        }
+    }
+
+    /// Published so the KVM Machines row can show a "restarting…" spinner.
+    @Published private(set) var restartingServiceHosts: Set<String> = []
+    private var lastServiceRestart: [String: Date] = [:]
+    private let serviceRestartCooldown: TimeInterval = 15
+
+    /// The box is reachable, but its serve service at 127.0.0.1:9110 is down —
+    /// the agent is deployed, its session-1 serve just is not listening. Restart
+    /// the BezelAgentService task (End+Run, NOT a reinstall) and re-probe.
+    /// Throttled; `.unreachable` and `.notRunning` are handled elsewhere.
+    func restartService(host: String, force: Bool = false) {
+        let key = host.lowercased()
+        guard !host.isEmpty, !restartingServiceHosts.contains(key) else { return }
+        if !force, let last = lastServiceRestart[key],
+           Date().timeIntervalSince(last) < serviceRestartCooldown {
+            return
+        }
+        lastServiceRestart[key] = Date()
+        restartingServiceHosts.insert(key)
+        Task { @MainActor in
+            _ = await Task.detached {
+                BezelAgentService.restartAndWait(host: host, timeout: 4)
+            }.value
+            restartingServiceHosts.remove(key)
             checkParity()
         }
     }
@@ -1829,6 +1862,13 @@ final class MonitorController: ObservableObject {
                 syncKVMState()
                 return
             }
+
+            // Pre-flight nudge: if the machine we just armed is known to have its
+            // serve service (:9110) down, kick it so console input lands once the
+            // channel is up. Non-blocking, off the last probe's cached state; the
+            // transport's own reconnect does the rest (no change to it).
+            let armedHost = chain.first?.host ?? proxyHost
+            if machineHealth[armedHost] == .serveDown { restartService(host: armedHost) }
 
             // Wait for the agent's own reply rather than trusting that ssh
             // started. Roughly a second of that budget is PowerShell login-shell
