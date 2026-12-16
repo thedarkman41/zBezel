@@ -33,9 +33,15 @@ $me        = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $action    = New-ScheduledTaskAction -Execute "wscript.exe" -Argument ('"{0}"' -f $vbs)
 $trigger   = New-ScheduledTaskTrigger -AtLogOn -User $me
 $principal = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Highest
+# Keep the Session-1 serve agent (the 127.0.0.1:9110 Bezel service) up: no
+# run-time cap (PT0S, so it is never killed at Task Scheduler's 72h default),
+# relaunch on any failed exit for effectively unlimited attempts (999 x 1 min),
+# never stop when the box stops being idle, and never let an overlapping trigger
+# collide on the port (IgnoreNew).
 $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries `
-                -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) `
-                -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+                -DontStopIfGoingOnBatteries -DontStopOnIdleEnd `
+                -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) `
+                -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
 
 Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger `
     -Principal $principal -Settings $settings -Force | Out-Null
