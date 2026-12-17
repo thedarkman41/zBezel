@@ -576,21 +576,39 @@ actor RemoteAgent {
     /// One short-lived ssh each, paid once when the KVM is armed.
     static func desktopSize(host: String, exePath: String) -> CGSize? {
         guard !host.isEmpty else { return nil }
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-        task.arguments = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-                          host, "& \"\(exePath)\" client cursor"]
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.standardError = FileHandle.nullDevice
-        do { try task.run() } catch { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        task.waitUntilExit()
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let v = json["virtual"] as? [String: Any],
-              let w = v["w"] as? Int, let h = v["h"] as? Int,
-              w > 1, h > 1 else { return nil }
-        return CGSize(width: w, height: h)
+
+        // The first SSH call after launch can collide with a burst of connections while the box is busy;
+        // a single cold failure must not leave the machine stuck at its stale pinned size.
+        for attempt in 0..<3 {
+            if attempt > 0 {
+                Thread.sleep(forTimeInterval: 0.8)
+            }
+
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+            task.arguments = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                              host, "& \"\(exePath)\" client cursor"]
+            let pipe = Pipe()
+            task.standardOutput = pipe
+            task.standardError = FileHandle.nullDevice
+            do {
+                try task.run()
+            } catch {
+                continue
+            }
+
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            task.waitUntilExit()
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let v = json["virtual"] as? [String: Any],
+                  let w = v["w"] as? Int, let h = v["h"] as? Int,
+                  w > 1, h > 1 else {
+                continue
+            }
+            return CGSize(width: w, height: h)
+        }
+
+        return nil
     }
 
     /// Drop the shared SSH connection, e.g. when the host setting changes.
