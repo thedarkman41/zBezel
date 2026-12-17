@@ -172,9 +172,12 @@ enum MacDragReceive {
     }
 
     /// C:\Users\x\a b.txt -> /C:/Users/x/a b.txt (modern scp speaks SFTP, so no shell quoting).
-    private static func scpRemotePath(_ path: String) -> String {
+    /// Glob characters are backslash-escaped: scp's SFTP mode globs the remote name,
+    /// so an unescaped `a[1].txt` would be read as a pattern, not a filename.
+    static func scpRemotePath(_ path: String) -> String {
         var p = path.replacingOccurrences(of: "\\", with: "/")
         if p.count >= 2, p[p.index(after: p.startIndex)] == ":" { p = "/" + p }
+        for c in ["[", "]", "*", "?"] { p = p.replacingOccurrences(of: c, with: "\\" + c) }
         return p
     }
 

@@ -21,3 +21,9 @@ cp "$REPO/Tests/bezel-health-selftest.swift" "$OUT/main.swift"
 
 swiftc -o "$OUT/selftest" "$OUT/AgentHealth.swift" "$OUT/main.swift"
 "$OUT/selftest"
+
+# PC→Mac drag: remote-path escaping and agent JSON parsing (MacDragReceive.swift).
+cp "$REPO/Sources/MacDragReceive.swift" "$OUT/MacDragReceive.swift"
+cp "$REPO/Tests/pc2mac-selftest.swift" "$OUT/main.swift"
+swiftc -o "$OUT/pc2mac-selftest" "$OUT/MacDragReceive.swift" "$OUT/main.swift"
+"$OUT/pc2mac-selftest"
