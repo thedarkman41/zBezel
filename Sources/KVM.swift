@@ -2366,6 +2366,22 @@ final class KVMController {
         side = .here
         KVMLog.write("crossed BACK to \(Int(landing.maxX - 2)),\(Int(y))")
 
+        // PC→Mac drag: the pointer came home with the left button still held.
+        // Recognised and handled by PCToMacDrag (a plain crossing returns false).
+        let dragHost = host, dragName = nameFor(host), dragExe = exePath, box = transport
+        let beginDrag = { [weak self] in
+            MainActor.assumeIsolated {
+                PCToMacDrag.shared.begin(
+                    host: dragHost, exePath: dragExe, hostName: dragName,
+                    cancelBoxDrag: {
+                        box.send("K 27 1"); box.send("K 27 0")   // Escape ends the Explorer drag
+                        box.send("B 1 0")                         // and release the box's button
+                    },
+                    stillHome: { self?.side == .here })
+            }
+        }
+        if Thread.isMainThread { beginDrag() } else { DispatchQueue.main.async { beginDrag() } }
+
         // Only hand the PANEL back to the Mac when the Mac actually drives it on
         // macInput. Where it does not — proxy-only, or DisplayPort switched off in
         // the Input tab — there is no Mac view to return to, and writing macInput

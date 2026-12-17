@@ -93,16 +93,19 @@ per-file progress inside a folder.
   move in step (new `client dragfiles` must ship before the Mac path relies on it).
 
 ## Results (2026-12-16)
-Status: agent + Mac receive/ghost/drop pieces implemented and building; the single
-`handBack()` hook in `Sources/KVM.swift` is NOT yet applied — that file is locked by
-another session (4ea3c889). The ready-to-paste hook is in the side-session notes
-(`pc2mac-kvm-hook.patch.md`). Until it lands, nothing triggers `PCToMacDrag`.
+Status: implemented to the spec and built. The `handBack()` hook in `Sources/KVM.swift`
+is applied (16 lines) and the app built with it: `build-app.sh` exit 0, `selftest.sh`
+12 checks 0 failed, `codesign --verify --deep --strict /Applications/zBezel.app` OK.
+The new agent (`Agent/BezelAgent.cs`) is NOT deployed to any box.
 
-- A1 not checked — pending darkman's on-box verification (and the KVM hook).
-- A2 not checked — pending darkman's on-box verification (new agent not deployed; boxes mid-scan). C# cannot be compiled on the Mac, so `/warnaserror` compile of the new `DragSource` is unverified until deploy-agent.sh builds it on a box.
+- A1 not checked — pending darkman's on-box verification.
+- A2 not checked — pending darkman's on-box verification (needs the new agent deployed). The new C# has never been compiled: no csc on the Mac, and the box build uses `/warnaserror`; a compile-only check on an idle box comes first.
 - A3 not checked — pending darkman's on-box verification.
 - A4 not checked — pending darkman's on-box verification.
 - A5 not checked — pending darkman's on-box verification.
-- A6 passed: `Scripts/build-app.sh` exit 0, `codesign --verify --deep --strict /Applications/zBezel.app` OK, `Scripts/selftest.sh` 12 checks 0 failed.
+- A6 passed: build-app.sh exit 0 (with the hook), strict codesign OK, selftest 12/12.
 
-Notes: button-down at the crossing is read from the Mac's own hardware state (`CGEventSource.buttonState`), since the Mac is the machine whose button is held; the agent also reports `buttonDown` in `client cursor` per S1. Code was written via ai-gateway `codex-cli` and reviewed/adapted by Claude (scp path quoting removed: modern scp speaks SFTP).
+Notes: button-down at the crossing is read from the Mac's own hardware state
+(`CGEventSource.buttonState`); the agent also reports `buttonDown` in `client cursor`
+per S1. Code written via ai-gateway `codex-cli`, reviewed and adapted by Claude (scp
+path quoting removed: modern scp speaks SFTP).
