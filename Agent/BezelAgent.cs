@@ -342,6 +342,7 @@ internal static class BezelAgent
             case "setraw": CmdSetRaw(targets, args); return true;
             case "probe":  CmdProbe(targets, args);  return true;
             case "cursor":   CmdCursor();            return true;
+            case "dragfiles": CmdDragFiles();        return true;
             case "keystate": CmdKeyState();          return true;
             case "clip":     CmdClip();              return true;
             case "screenshot": CmdScreenshot(args);  return true;
@@ -1192,10 +1193,22 @@ internal static class BezelAgent
         }
         Console.WriteLine("{\"ok\":true,\"x\":" + p.x + ",\"y\":" + p.y
             + ",\"cursorFlags\":" + CursorFlags()
+            + ",\"buttonDown\":" + (DragSource.LeftButtonDown() ? "true" : "false")
             + ",\"virtual\":{\"x\":" + GetSystemMetrics(SM_XVIRTUALSCREEN)
             + ",\"y\":" + GetSystemMetrics(SM_YVIRTUALSCREEN)
             + ",\"w\":" + GetSystemMetrics(SM_CXVIRTUALSCREEN)
             + ",\"h\":" + GetSystemMetrics(SM_CYVIRTUALSCREEN) + "}}");
+        return 0;
+    }
+
+    /// The box's foreground Explorer/Desktop selection (item under the pointer
+    /// first), for a PC→Mac drag. Answered from the session-1 service for the
+    /// same reason as `cursor`.
+    private static int CmdDragFiles()
+    {
+        string source;
+        var files = DragSource.ResolveFiles(out source);
+        Console.WriteLine(DragSource.ToJson(files, source));
         return 0;
     }
 
@@ -4808,6 +4821,197 @@ internal static class DragGhost
     }
 }
 
+
+/// What a PC→Mac drag is carrying, inferred from the box's own state: Windows
+/// cannot show an outside observer a live OLE payload, so the dragged set is the
+/// item under the pointer (if selected) or else the foreground Explorer/Desktop
+/// selection. Read at the crossing instant, before focus or selection moves.
+internal static class DragSource
+{
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr hwnd, StringBuilder text, int max);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+    [DllImport("user32.dll", EntryPoint = "GetAsyncKeyState")]
+    private static extern short DS_GetAsyncKeyState(int vk);
+
+    internal static bool LeftButtonDown() { return (DS_GetAsyncKeyState(0x01) & 0x8000) != 0; }
+
+    private static List<string> DesktopFolders()
+    {
+        var l = new List<string>();
+        l.Add(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory));
+        var common = Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory);
+        if (!string.IsNullOrEmpty(common) && !l.Contains(common)) l.Add(common);
+        return l;
+    }
+
+    private static void AddIfExists(List<string> files, string path)
+    {
+        if (string.IsNullOrEmpty(path)) return;
+        var full = Path.GetFullPath(path);
+        if ((File.Exists(full) || Directory.Exists(full)) && !files.Contains(full)) files.Add(full);
+    }
+
+    /// Explorer may hide extensions, so match the stem as well as the name.
+    private static void ResolveName(List<string> result, List<string> folders, string name)
+    {
+        foreach (var folder in folders)
+        {
+            var before = result.Count;
+            AddIfExists(result, Path.Combine(folder, name));
+            if (result.Count > before || !Directory.Exists(folder)) continue;
+            foreach (var entry in Directory.GetFileSystemEntries(folder))
+                if (string.Equals(Path.GetFileNameWithoutExtension(entry), name, StringComparison.OrdinalIgnoreCase))
+                    AddIfExists(result, entry);
+        }
+    }
+
+    private static object Get(object o, string member)
+    {
+        return o.GetType().InvokeMember(member, BindingFlags.GetProperty, null, o, null);
+    }
+
+    private static object ShellWindowFor(IntPtr hwnd)
+    {
+        var shellType = Type.GetTypeFromProgID("Shell.Application");
+        var shell = Activator.CreateInstance(shellType);
+        var windows = shellType.InvokeMember("Windows", BindingFlags.InvokeMethod, null, shell, null);
+        var count = Convert.ToInt32(Get(windows, "Count"));
+        for (int i = 0; i < count; i++)
+        {
+            var w = windows.GetType().InvokeMember("Item", BindingFlags.InvokeMethod, null, windows, new object[] { i });
+            if (w == null) continue;
+            if (Convert.ToInt64(Get(w, "HWND")) == hwnd.ToInt64()) return w;
+        }
+        return null;
+    }
+
+    internal static List<string> ResolveFiles(out string source)
+    {
+        source = "none";
+        var result = new List<string>();
+        try
+        {
+            var fg = GetForegroundWindow();
+            var sb = new StringBuilder(256);
+            GetClassName(fg, sb, sb.Capacity);
+            var cls = sb.ToString();
+            bool explorer = cls == "CabinetWClass" || cls == "ExplorerWClass";
+            bool desktop = cls == "Progman" || cls == "WorkerW";
+            if (!explorer && !desktop) return result;
+
+            object shellWindow = explorer ? ShellWindowFor(fg) : null;
+            var folders = DesktopFolders();
+            if (explorer)
+            {
+                if (shellWindow == null) return result;
+                var url = Convert.ToString(Get(shellWindow, "LocationURL"));
+                if (!string.IsNullOrEmpty(url)) folders = new List<string> { new Uri(url).LocalPath };
+            }
+
+            // 1. The item under the pointer, when it is part of the selection.
+            try
+            {
+                var p = Cursor.Position;
+                var el = AutomationElement.FromPoint(new System.Windows.Point(p.X, p.Y));
+                for (int depth = 0; el != null && depth < 4; depth++)
+                {
+                    var ct = el.Current.ControlType;
+                    if ((ct == ControlType.ListItem || ct == ControlType.DataItem) && !string.IsNullOrEmpty(el.Current.Name))
+                    {
+                        object pat;
+                        if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat)
+                            && ((SelectionItemPattern)pat).Current.IsSelected)
+                        {
+                            ResolveName(result, folders, el.Current.Name);
+                            if (result.Count > 0) { source = "item-under-point"; return result; }
+                        }
+                        break;
+                    }
+                    el = TreeWalker.ControlViewWalker.GetParent(el);
+                }
+            }
+            catch (Exception e) { BezelAgent.Log("dragfiles under-point: " + e.Message); }
+
+            // 2. The selection.
+            if (explorer)
+            {
+                var doc = Get(shellWindow, "Document");
+                var items = doc.GetType().InvokeMember("SelectedItems", BindingFlags.InvokeMethod, null, doc, null);
+                var count = Convert.ToInt32(Get(items, "Count"));
+                for (int i = 0; i < count; i++)
+                {
+                    var it = items.GetType().InvokeMember("Item", BindingFlags.InvokeMethod, null, items, new object[] { i });
+                    AddIfExists(result, Convert.ToString(Get(it, "Path")));
+                }
+            }
+            else
+            {
+                var progman = FindWindowEx(IntPtr.Zero, IntPtr.Zero, "Progman", null);
+                var view = progman == IntPtr.Zero ? IntPtr.Zero : FindWindowEx(progman, IntPtr.Zero, "SHELLDLL_DefView", null);
+                if (view == IntPtr.Zero)
+                {
+                    IntPtr worker = IntPtr.Zero;
+                    while (view == IntPtr.Zero && (worker = FindWindowEx(IntPtr.Zero, worker, "WorkerW", null)) != IntPtr.Zero)
+                        view = FindWindowEx(worker, IntPtr.Zero, "SHELLDLL_DefView", null);
+                }
+                if (view != IntPtr.Zero)
+                {
+                    var all = AutomationElement.FromHandle(view).FindAll(TreeScope.Descendants,
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem));
+                    for (int i = 0; i < all.Count; i++)
+                    {
+                        try
+                        {
+                            object pat;
+                            if (all[i].TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat)
+                                && ((SelectionItemPattern)pat).Current.IsSelected)
+                                ResolveName(result, folders, all[i].Current.Name);
+                        }
+                        catch (Exception) { }
+                    }
+                }
+            }
+            if (result.Count > 0) source = "selection";
+        }
+        catch (Exception e)
+        {
+            BezelAgent.Log("dragfiles: " + e.Message);
+            result.Clear();
+            source = "none";
+        }
+        return result;
+    }
+
+    private static string Escape(string v)
+    {
+        var b = new StringBuilder();
+        foreach (var c in v ?? "")
+        {
+            if (c == '"') b.Append("\\\"");
+            else if (c == '\\') b.Append("\\\\");
+            else if (c == '\n') b.Append("\\n");
+            else if (c == '\r') b.Append("\\r");
+            else if (c == '\t') b.Append("\\t");
+            else if (c < 0x20) b.Append("\\u").Append(((int)c).ToString("x4"));
+            else b.Append(c);
+        }
+        return b.ToString();
+    }
+
+    internal static string ToJson(List<string> files, string source)
+    {
+        var b = new StringBuilder("{\"ok\":true,\"source\":\"" + Escape(source) + "\",\"files\":[");
+        for (int i = 0; i < files.Count; i++)
+        {
+            if (i > 0) b.Append(",");
+            b.Append("\"").Append(Escape(files[i])).Append("\"");
+        }
+        return b.Append("]}").ToString();
+    }
+}
 
 /// Where a dragged file actually lands.
 ///
