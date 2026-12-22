@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 
 /// PC→Mac drag: files pulled FROM a Windows box onto the Mac.
 ///
@@ -16,6 +17,7 @@ enum MacDragReceive {
     private final class Run {
         let done: (Bool, String, [URL]) -> Void
         var process: Process?
+        var launched = false
         var cancelled = false
         var finished = false
         init(done: @escaping (Bool, String, [URL]) -> Void) { self.done = done }
@@ -39,6 +41,7 @@ enum MacDragReceive {
         let output = Pipe()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
         process.arguments = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                             "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3",
                              host, "& \"\(exePath)\" client dragfiles"]
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
@@ -78,17 +81,21 @@ enum MacDragReceive {
                 if stop { break }
                 let process = Process()
                 process.executableURL = URL(fileURLWithPath: "/usr/bin/scp")
-                process.arguments = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-r",
+                process.arguments = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                                     "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3", "-r",
                                      "\(host):\(scpRemotePath(path))", directory.path]
                 process.standardOutput = FileHandle.nullDevice
                 process.standardError = FileHandle.nullDevice
                 lock.lock()
                 if run.cancelled || run.finished { lock.unlock(); break }
                 run.process = process
+                run.launched = false
                 lock.unlock()
                 do { try process.run() } catch {
-                    lock.lock(); run.process = nil; let was = run.cancelled || run.finished; lock.unlock()
+                    lock.lock(); run.process = nil; run.launched = false
+                    let cancelled = run.cancelled; let was = run.cancelled || run.finished; lock.unlock()
                     timer.cancel()
+                    if cancelled { discard(stage: stage) }
                     if !was {
                         finish(stage: stage, ok: false,
                                message: "could not copy \((path as NSString).lastPathComponent): \(error.localizedDescription)",
@@ -96,8 +103,17 @@ enum MacDragReceive {
                     }
                     return
                 }
+                lock.lock()
+                run.launched = true
+                let stopAfterLaunch = run.cancelled || run.finished
+                lock.unlock()
+                if stopAfterLaunch {
+                    process.terminate()
+                    process.waitUntilExit()
+                    break
+                }
                 process.waitUntilExit()
-                lock.lock(); run.process = nil; let was = run.cancelled || run.finished; lock.unlock()
+                lock.lock(); run.process = nil; run.launched = false; let was = run.cancelled || run.finished; lock.unlock()
                 if was { break }
                 guard process.terminationStatus == 0 else {
                     timer.cancel()
@@ -108,38 +124,74 @@ enum MacDragReceive {
                 }
             }
             timer.cancel()
-            lock.lock(); let was = run.cancelled || run.finished; lock.unlock()
+            lock.lock()
+            let cancelled = run.cancelled
+            let finished = run.finished
+            lock.unlock()
+            if cancelled { discard(stage: stage) }
+            let was = cancelled || finished
             if !was { finish(stage: stage, ok: true, message: "", urls: topLevelItems(in: directory)) }
         }
     }
 
-    /// Stop the copy and remove the stage. Calls `done(false, "abandoned", [])` once.
-    static func cancel(stage: String) {
+    /// Stop the copy. The run's own worker thread performs the discard once it
+    /// unwinds; this only signals termination. Calls `done(false, "abandoned", [])`
+    /// once. Returns true when a live run existed (its worker owns the cleanup).
+    @discardableResult static func cancel(stage: String) -> Bool {
         lock.lock()
-        guard let run = runs[stage], !run.finished else { lock.unlock(); return }
+        guard let run = runs[stage], !run.finished else { lock.unlock(); return false }
         run.cancelled = true
         run.finished = true
         let process = run.process
+        let launched = run.launched
         runs.removeValue(forKey: stage)
         lock.unlock()
-        if let process, process.isRunning { process.terminate() }
-        discard(stage: stage)
         run.done(false, "abandoned", [])
+        DispatchQueue.global(qos: .utility).async {
+            guard launched, let process else { return }
+            if process.isRunning { process.terminate() }
+            let deadline = Date().addingTimeInterval(2)
+            while process.isRunning && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            if process.isRunning && process.processIdentifier > 0 {
+                kill(process.processIdentifier, SIGKILL)
+            }
+        }
+        return true
     }
 
     /// Move the staged items into `destinationFolder`; never overwrites.
-    static func deliver(stage: String, to destinationFolder: URL) -> [URL] {
+    static func deliver(stage: String, to destinationFolder: URL) -> (moved: [URL], remaining: Int) {
         let manager = FileManager.default
         let source = incomingRoot.appendingPathComponent(stage, isDirectory: true)
         guard let items = try? manager.contentsOfDirectory(
-            at: source, includingPropertiesForKeys: nil, options: []) else { return [] }
+            at: source, includingPropertiesForKeys: nil, options: []) else { return ([], 0) }
         var moved: [URL] = []
+        var remaining = 0
         for item in items {
-            let target = uniqueURL(for: item, in: destinationFolder)
-            if (try? manager.moveItem(at: item, to: target)) != nil { moved.append(target) }
+            var target = uniqueURL(for: item, in: destinationFolder)
+            do {
+                try manager.moveItem(at: item, to: target)
+                moved.append(target)
+            } catch {
+                let nsError = error as NSError
+                if (nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileWriteFileExistsError)
+                    || manager.fileExists(atPath: target.path) {
+                    target = uniqueURL(for: item, in: destinationFolder)
+                    do {
+                        try manager.moveItem(at: item, to: target)
+                        moved.append(target)
+                    } catch {
+                        remaining += 1
+                    }
+                } else {
+                    remaining += 1
+                }
+            }
         }
-        try? manager.removeItem(at: source)
-        return moved
+        if remaining == 0 { try? manager.removeItem(at: source) }
+        return (moved, remaining)
     }
 
     static func discard(stage: String) {
@@ -177,7 +229,7 @@ enum MacDragReceive {
     static func scpRemotePath(_ path: String) -> String {
         var p = path.replacingOccurrences(of: "\\", with: "/")
         if p.count >= 2, p[p.index(after: p.startIndex)] == ":" { p = "/" + p }
-        for c in ["[", "]", "*", "?"] { p = p.replacingOccurrences(of: c, with: "\\" + c) }
+        for c in ["[", "]", "*", "?", "{", "}"] { p = p.replacingOccurrences(of: c, with: "\\" + c) }
         return p
     }
 
@@ -199,7 +251,9 @@ enum MacDragReceive {
 
     private static func uniqueURL(for source: URL, in folder: URL) -> URL {
         let name = source.lastPathComponent
-        let ext = source.pathExtension
+        var isDirectory: ObjCBool = false
+        FileManager.default.fileExists(atPath: source.path, isDirectory: &isDirectory)
+        let ext = isDirectory.boolValue ? "" : source.pathExtension
         let base = ext.isEmpty ? name : String(name.dropLast(ext.count + 1))
         var candidate = folder.appendingPathComponent(name)
         var n = 2

@@ -2368,11 +2368,14 @@ final class KVMController {
 
         // PC→Mac drag: the pointer came home with the left button still held.
         // Recognised and handled by PCToMacDrag (a plain crossing returns false).
+        // Capture the left-button state synchronously at the crossing: a fast
+        // release before the async begin() runs must not lose the drag signal.
+        let buttonHeld = CGEventSource.buttonState(.hidSystemState, button: .left)
         let dragHost = host, dragName = nameFor(host), dragExe = exePath, box = transport
         let beginDrag = { [weak self] in
             MainActor.assumeIsolated {
                 PCToMacDrag.shared.begin(
-                    host: dragHost, exePath: dragExe, hostName: dragName,
+                    host: dragHost, exePath: dragExe, hostName: dragName, buttonHeld: buttonHeld,
                     cancelBoxDrag: {
                         box.send("K 27 1"); box.send("K 27 0")   // Escape ends the Explorer drag
                         box.send("B 1 0")                         // and release the box's button

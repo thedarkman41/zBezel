@@ -49,6 +49,7 @@ final class MacDragGhost {
         panel.level = .statusBar
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
     }
 
     func show() {
@@ -76,8 +77,7 @@ final class MacDragGhost {
         setLabel(text)
         progressIndicator.stopAnimation(nil)
         progressIndicator.isHidden = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, delay)) { [weak self] in
-            guard let self else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, delay)) {
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.25
                 self.panel.animator().alphaValue = 0
@@ -108,7 +108,15 @@ final class MacDragGhost {
 
     private func updatePosition() {
         let p = NSEvent.mouseLocation
-        panel.setFrameOrigin(NSPoint(x: p.x + 14, y: p.y - panel.frame.height - 14))
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(p) }) ?? NSScreen.main
+        let visibleFrame = screen?.visibleFrame ?? .zero
+        let width = panel.frame.width
+        let height = panel.frame.height
+        let desiredX = p.x + 14
+        let desiredY = p.y - height - 14
+        let x = min(max(desiredX, visibleFrame.minX), visibleFrame.maxX - width)
+        let y = min(max(desiredY, visibleFrame.minY), visibleFrame.maxY - height)
+        panel.setFrameOrigin(NSPoint(x: x, y: y))
     }
 }
 
@@ -125,16 +133,18 @@ enum MacDropResolver {
 
         for window in windows {
             guard let layer = window[kCGWindowLayer as String] as? Int, layer == 0,
+                  let alpha = window[kCGWindowAlpha as String] as? Double, alpha > 0,
                   let dict = window[kCGWindowBounds as String] as? NSDictionary,
                   let bounds = CGRect(dictionaryRepresentation: dict as CFDictionary),
                   bounds.contains(point),
                   let owner = window[kCGWindowOwnerName as String] as? String
             else { continue }
             guard owner == "Finder" else { return nil }
+            guard isAccessibilityTrusted() else { return nil }
             if let pid = window[kCGWindowOwnerPID as String] as? NSNumber,
                let url = finderFolderAtPoint(pid: pid.int32Value, point: point),
                isExistingDirectory(url) { return url }
-            return desktopDirectory()
+            return nil
         }
         return desktopDirectory()
     }
@@ -149,7 +159,14 @@ enum MacDropResolver {
         for _ in 0..<64 {
             var doc: CFTypeRef?
             if AXUIElementCopyAttributeValue(current, kAXDocumentAttribute as CFString, &doc) == .success,
-               let s = doc as? String, let url = URL(string: s), url.isFileURL { return url }
+               let s = doc as? String {
+                let url = URL(string: s).flatMap { $0.isFileURL ? $0 : nil }
+                    ?? (s.hasPrefix("file://")
+                        ? String(s.dropFirst("file://".count)).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed).flatMap { URL(string: "file://" + $0) }
+                        : nil)
+                    ?? (s.hasPrefix("/") ? URL(fileURLWithPath: s) : nil)
+                if let url, url.isFileURL { return url }
+            }
             var role: CFTypeRef?
             if AXUIElementCopyAttributeValue(current, kAXRoleAttribute as CFString, &role) == .success,
                let r = role as? String, r == (kAXWindowRole as String) { return nil }

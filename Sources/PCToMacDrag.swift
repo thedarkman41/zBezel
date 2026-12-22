@@ -18,6 +18,8 @@ final class PCToMacDrag {
     private var ghost: MacDragGhost?
     private var watch: Timer?
     private var escMonitor: Any?
+    private var localEscMonitor: Any?
+    private var delivering = false
     private var started = Date()
     private var files: [String] = []
     private var label = ""
@@ -34,12 +36,12 @@ final class PCToMacDrag {
     /// nothing more to do. `cancelBoxDrag` ends the drag on the box so its button
     /// is not left held with nobody to release it.
     @discardableResult
-    func begin(host: String, exePath: String, hostName: String,
+    func begin(host: String, exePath: String, hostName: String, buttonHeld: Bool,
                cancelBoxDrag: () -> Void, stillHome: @escaping () -> Bool) -> Bool {
-        guard CGEventSource.buttonState(.hidSystemState, button: .left) else { return false }
-        if let old = stage { abandon(old, why: "a new drag came home before the last finished") }
+        guard buttonHeld else { return false }
+        if stage != nil { if delivering { detachDelivering() } else if let old = stage { abandon(old, why: "a new drag came home before the last finished") } }
 
-        let id = "pz" + String(UInt64(Date().timeIntervalSince1970 * 1000))
+        let id = "pz" + String(UInt64(Date().timeIntervalSince1970 * 1000)) + "-" + String(format: "%04x", UInt32.random(in: 0...0xFFFF))
         stage = id
         self.stillHome = stillHome
         started = Date()
@@ -113,15 +115,24 @@ final class PCToMacDrag {
         escMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in
             if e.keyCode == 53 {
                 MainActor.assumeIsolated {
-                    if let id = self?.stage { self?.abandon(id, why: "Escape pressed") }
+                    if let id = self?.stage, self?.released == false { self?.abandon(id, why: "Escape pressed") }
                 }
             }
+        }
+        localEscMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            if e.keyCode == 53 {
+                MainActor.assumeIsolated {
+                    if let id = self?.stage, self?.released == false { self?.abandon(id, why: "Escape pressed") }
+                }
+            }
+            return e
         }
     }
 
     private func removeWatch() {
         watch?.invalidate(); watch = nil
         if let m = escMonitor { NSEvent.removeMonitor(m); escMonitor = nil }
+        if let m = localEscMonitor { NSEvent.removeMonitor(m); localEscMonitor = nil }
     }
 
     private func tick() {
@@ -130,6 +141,12 @@ final class PCToMacDrag {
         if Date().timeIntervalSince(started) > 600 { abandon(id, why: "no release within 10 minutes"); return }
         if !CGEventSource.buttonState(.hidSystemState, button: .left) {
             released = true
+            // Once released, a still-running copy must not be cancelled by a stray
+            // Escape in any app; stop reacting to Escape and stop the 60Hz follow
+            // timer, but keep the copy going.
+            if let m = escMonitor { NSEvent.removeMonitor(m); escMonitor = nil }
+            if let m = localEscMonitor { NSEvent.removeMonitor(m); localEscMonitor = nil }
+            watch?.invalidate(); watch = nil
             ghost?.stopFollowing()
             releaseFolder = MacDropResolver.folderUnderPointer()
             KVMLog.write("PC→Mac drag \(id) released over "
@@ -142,11 +159,31 @@ final class PCToMacDrag {
     private func deliver(_ id: String) {
         guard stage == id else { return }
         if let folder = releaseFolder {
-            let moved = MacDragReceive.deliver(stage: id, to: folder)
-            KVMLog.write("PC→Mac drag \(id) delivered \(moved.count) item(s) to \(folder.path)")
-            finishUI(id, text: moved.isEmpty ? "Could not place the files"
-                                             : "Copied to \(folder.lastPathComponent)",
-                     discardStage: false)
+            // The move can be slow (cross-volume / network). Run it off the main
+            // actor so the UI never blocks; the captured ghost closes itself even
+            // if a new drag has since taken this object's single-flight slot.
+            let g = ghost
+            delivering = true
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = MacDragReceive.deliver(stage: id, to: folder)
+                DispatchQueue.main.async { MainActor.assumeIsolated { [weak self] in
+                    KVMLog.write("PC→Mac drag \(id) delivered \(result.moved.count) item(s) to \(folder.path)"
+                                 + (result.remaining > 0 ? " (\(result.remaining) left in staging)" : ""))
+                    let text: String
+                    if result.moved.isEmpty {
+                        text = result.remaining > 0
+                            ? "Could not place the files — kept in Caches/zBezel/incoming/\(id)"
+                            : "Could not place the files"
+                    } else if result.remaining > 0 {
+                        text = "Copied \(result.moved.count), \(result.remaining) left in Caches/zBezel/incoming/\(id)"
+                    } else {
+                        text = "Copied to \(folder.lastPathComponent)"
+                    }
+                    let hold: TimeInterval = result.remaining > 0 ? 5 : 1.8
+                    g?.finish(text: text, after: hold)
+                    if let self, self.stage == id { self.removeWatch(); self.ghost = nil; self.stage = nil; self.delivering = false }
+                } }
+            }
         } else {
             let kept = MacDragReceive.incomingRoot.appendingPathComponent(id).path
             KVMLog.write("PC→Mac drag \(id): nothing resolvable under the pointer; kept in \(kept)")
@@ -155,12 +192,17 @@ final class PCToMacDrag {
         }
     }
 
+    /// Let go of a drag whose files are still being moved on a background queue,
+    /// WITHOUT cancelling or discarding it. The in-flight move finishes on its own
+    /// and closes its own captured ghost; this frees the single-flight slot for a
+    /// new drag.
+    private func detachDelivering() { removeWatch(); ghost = nil; stage = nil; delivering = false }
+
     func abandon(_ id: String, why: String) {
-        guard stage == id else { return }
+        guard stage == id, !delivering else { return }   // a mid-move drag is never cancelled
         KVMLog.write("PC→Mac drag \(id) abandoned: \(why)")
-        MacDragReceive.cancel(stage: id)
-        MacDragReceive.discard(stage: id)
-        finishUI(id, text: "Drag cancelled", discardStage: true, hold: 0.6)
+        let owned = MacDragReceive.cancel(stage: id)
+        finishUI(id, text: "Drag cancelled", discardStage: !owned, hold: 0.6)
     }
 
     private func finishUI(_ id: String, text: String, discardStage: Bool, hold: TimeInterval = 1.8) {
@@ -170,5 +212,6 @@ final class PCToMacDrag {
         ghost?.finish(text: text, after: hold)
         ghost = nil
         stage = nil
+        delivering = false
     }
 }
