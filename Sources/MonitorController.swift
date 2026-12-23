@@ -157,6 +157,10 @@ final class MonitorController: ObservableObject {
     private let kvm = KVMController()
     let discovery = KVMDiscovery()
 
+    /// While the KVM is wanted on but cannot arm because Accessibility is not yet
+    /// granted, this retries on its own so the KVM is never left silently off.
+    private var armRetryTimer: Timer?
+
     /// Hosts pinned by hand — the fallback for a machine discovery cannot see
     /// (a different subnet, no broadcast). Kept apart from the discovered set so
     /// a rebuild never loses them, and persisted on their own.
@@ -1805,6 +1809,7 @@ final class MonitorController: ObservableObject {
         // Remember the choice even if bringing it up fails, so a host that was
         // simply asleep does not silently switch the feature off for good.
         UserDefaults.standard.set(on, forKey: "kvmEnabled")
+        if !on { stopArmRetry() }
         guard on != kvm.isEnabled else { return }
         if on {
             guard !kvmMachines.isEmpty || !proxyHost.isEmpty else {
@@ -2457,6 +2462,16 @@ final class MonitorController: ObservableObject {
                 self?.reprobeSoon(after: 5)
             }
         }
+
+        // Returning to zBezel is the moment the user most likely just granted
+        // Accessibility in System Settings; nudge a pending arm-retry at once
+        // instead of waiting for the next 5s tick.
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                if self?.armRetryTimer != nil { self?.armRetryTick() }
+            }
+        }
     }
 
     /// Put the KVM back the way it was left.
@@ -2479,8 +2494,41 @@ final class MonitorController: ObservableObject {
                 // other machine not being on yet, and the switch stays on so
                 // it can simply be flicked again.
                 KVMLog.write("restore: could not arm on launch — \(problem)")
+                scheduleArmRetryIfNeeded()
             }
         }
+    }
+
+    /// Keep trying to arm while the KVM is wanted on but blocked only by a missing
+    /// Accessibility grant, and arm the moment the permission appears. A non-
+    /// Accessibility failure (host off, no machines) is left to the normal reprobe
+    /// path and never schedules a retry here.
+    private func scheduleArmRetryIfNeeded() {
+        guard armRetryTimer == nil, UserDefaults.standard.bool(forKey: "kvmEnabled"),
+              !kvm.isEnabled, !KVMController.hasInputPermission(prompt: false) else { return }
+        KVMLog.write("restore: not armed (Accessibility not granted) — will retry automatically once it is")
+        let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.armRetryTick() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        armRetryTimer = timer
+    }
+
+    private func armRetryTick() {
+        guard UserDefaults.standard.bool(forKey: "kvmEnabled"), !kvm.isEnabled else { stopArmRetry(); return }
+        guard KVMController.hasInputPermission(prompt: false) else { return }
+        Task { @MainActor in
+            await setKVM(true)
+            if kvm.isEnabled {
+                KVMLog.write("restore: armed after Accessibility was granted")
+                stopArmRetry()
+            }
+        }
+    }
+
+    private func stopArmRetry() {
+        armRetryTimer?.invalidate()
+        armRetryTimer = nil
     }
 
     func refreshDisplays() {

@@ -2374,7 +2374,7 @@ final class KVMController {
         let dragHost = host, dragName = nameFor(host), dragExe = exePath, box = transport
         let beginDrag = { [weak self] in
             MainActor.assumeIsolated {
-                PCToMacDrag.shared.begin(
+                _ = PCToMacDrag.shared.begin(
                     host: dragHost, exePath: dragExe, hostName: dragName, buttonHeld: buttonHeld,
                     cancelBoxDrag: {
                         box.send("K 27 1"); box.send("K 27 0")   // Escape ends the Explorer drag
